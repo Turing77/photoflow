@@ -1,0 +1,27 @@
+﻿{
+  "expo": {
+    "name": "Photo Flow",
+    "slug": "photo-flow",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "assetBundlePatterns": [
+      "**/*"
+    ],
+    "ios": {
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSPhotoLibraryUsageDescription": "Need access to your photo library so you can review local photos.",
+        "NSPhotoLibraryAddUsageDescription": "Need permission to delete photos after you confirm pending deletes."
+      }
+    },
+    "android": {
+      "package": "com.turingai.photoflow",
+      "permissions": [
+        "READ_MEDIA_IMAGES",
+        "READ_EXTERNAL_STORAGE",
+        "WRITE_EXTERNAL_STORAGE"
+      ]
+    }
+  }
+}
