@@ -7,11 +7,16 @@
     "start": "expo start",
     "android": "expo run:android",
     "ios": "expo run:ios",
+    "ios:prebuild": "expo prebuild --platform ios",
+    "build:ios:simulator": "npx eas-cli build --platform ios --profile simulator",
+    "build:ios:preview": "npx eas-cli build --platform ios --profile preview",
+    "build:ios:production": "npx eas-cli build --platform ios --profile production",
     "web": "expo start --web"
   },
   "dependencies": {
     "expo": "^54.0.33",
     "expo-dev-client": "~6.0.20",
+    "expo-image": "~3.0.11",
     "expo-media-library": "~18.2.1",
     "expo-status-bar": "~3.0.9",
     "react": "19.1.0",

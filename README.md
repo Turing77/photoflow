@@ -20,13 +20,14 @@ Photo Flow is a cross-platform Expo / React Native app for reviewing local photo
 - React Native 0.81
 - TypeScript
 - Native Android project generated with Expo prebuild
+- iOS builds configured for EAS cloud builds
 
 ## Project structure
 
 - `App.tsx`: main app logic, gestures, zoom, delete review modal, random batching
 - `android/`: generated native Android project for local builds and APK packaging
 - `app.json`: Expo app configuration
-- `eas.json`: EAS build configuration placeholder for future cloud builds
+- `eas.json`: EAS build profiles for iOS simulator, internal preview, and production builds
 
 ## Environment
 
@@ -82,6 +83,42 @@ Output APK:
 
 ```text
 android/app/build/outputs/apk/release/app-release.apk
+```
+
+## Build iOS
+
+iOS compilation requires Apple's toolchain. On Windows, use EAS cloud builds. On macOS, you can also generate and run the native iOS project locally.
+
+Before the first EAS build:
+
+```bash
+npx eas-cli login
+npx eas-cli build:configure
+```
+
+Build an iOS simulator app:
+
+```bash
+npm run build:ios:simulator
+```
+
+Build an internal iPhone install:
+
+```bash
+npm run build:ios:preview
+```
+
+Build a production App Store/TestFlight artifact:
+
+```bash
+npm run build:ios:production
+```
+
+On macOS, generate the native iOS project and run locally:
+
+```bash
+npm run ios:prebuild
+npm run ios
 ```
 
 ## Install APK with adb

@@ -1,5 +1,6 @@
 ﻿import { StatusBar } from "expo-status-bar";
 import * as MediaLibrary from "expo-media-library";
+import { Image as ExpoImage } from "expo-image";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Animated,
@@ -8,7 +9,6 @@ import {
   BackHandler,
   Dimensions,
   FlatList,
-  Image,
   Linking,
   Modal,
   PanResponder,
@@ -22,6 +22,7 @@ import {
 } from "react-native";
 
 type Decision = "keep" | "delete";
+type HorizontalPreviewDirection = "next" | "previous";
 type PhotoAsset = Pick<MediaLibrary.Asset, "id" | "uri" | "filename" | "mediaType" | "creationTime">;
 type HistoryEntry = {
   assetId: string;
@@ -34,13 +35,18 @@ type HistoryEntry = {
 
 const PAGE_SIZE = 120;
 const BATCH_SIZE = 20;
-const SWIPE_THRESHOLD = 110;
+const PREFETCH_AHEAD_COUNT = 6;
+const PRELOAD_RENDER_COUNT = 0;
+const HORIZONTAL_BROWSE_THRESHOLD = 72;
 const VERTICAL_SWIPE_THRESHOLD = 120;
 const SWIPE_VELOCITY_THRESHOLD = 0.45;
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get("window");
 const CARD_WIDTH = SCREEN_WIDTH - 24;
 const CARD_HEIGHT = Math.min(SCREEN_HEIGHT * 0.78, 760);
+const DRAWER_PREVIEW_DISTANCE = Math.min(CARD_WIDTH * 0.42, 180);
+const DRAWER_PANEL_WIDTH = Math.min(DRAWER_PREVIEW_DISTANCE + 52, CARD_WIDTH * 0.58);
 const TOP_SAFE_SPACING = Platform.OS === "android" ? (RNStatusBar.currentHeight ?? 0) + 8 : 8;
+const AnimatedExpoImage = Animated.createAnimatedComponent(ExpoImage);
 
 function shuffleAssets<T>(items: T[]) {
   const next = [...items];
@@ -70,6 +76,7 @@ export default function App() {
   const [permission, setPermission] = useState<MediaLibrary.PermissionResponse | null>(null);
   const [assets, setAssets] = useState<PhotoAsset[]>([]);
   const [assetPool, setAssetPool] = useState<PhotoAsset[]>([]);
+  const [assetLookup, setAssetLookup] = useState(() => new Map<string, PhotoAsset>());
   const [poolCursor, setPoolCursor] = useState(0);
   const [index, setIndex] = useState(0);
   const [pendingDeleteIds, setPendingDeleteIds] = useState<string[]>([]);
@@ -81,11 +88,20 @@ export default function App() {
   const [permissionMessage, setPermissionMessage] = useState<string | null>(null);
   const [deletePreviewVisible, setDeletePreviewVisible] = useState(false);
   const [previewingDeleteAssetId, setPreviewingDeleteAssetId] = useState<string | null>(null);
+  const [horizontalPreviewDirection, setHorizontalPreviewDirection] =
+    useState<HorizontalPreviewDirection | null>(null);
 
   const appState = useRef<AppStateStatus>(AppState.currentState);
   const translate = useRef(new Animated.ValueXY()).current;
   const zoomScale = useRef(new Animated.Value(1)).current;
   const zoomTranslate = useRef(new Animated.ValueXY()).current;
+  const assetPoolRef = useRef<PhotoAsset[]>([]);
+  const currentAssetRef = useRef<PhotoAsset | undefined>(undefined);
+  const previousAssetRef = useRef<PhotoAsset | undefined>(undefined);
+  const nextAssetRef = useRef<PhotoAsset | undefined>(undefined);
+  const indexRef = useRef(0);
+  const poolCursorRef = useRef(0);
+  const horizontalPreviewDirectionRef = useRef<HorizontalPreviewDirection | null>(null);
   const loadingRef = useRef(false);
   const isPinchingRef = useRef(false);
   const isPanningZoomRef = useRef(false);
@@ -100,6 +116,14 @@ export default function App() {
   useEffect(() => {
     loadingRef.current = loading;
   }, [loading]);
+
+  useEffect(() => {
+    assetPoolRef.current = assetPool;
+  }, [assetPool]);
+
+  useEffect(() => {
+    poolCursorRef.current = poolCursor;
+  }, [poolCursor]);
 
   const clampScale = useCallback((value: number) => Math.min(3, Math.max(1, value)), []);
 
@@ -172,15 +196,28 @@ export default function App() {
   }, []);
 
   const currentAsset = assets[index];
+  const previousAsset = assets[index - 1];
   const nextAsset = assets[index + 1];
+  const preloadAssets = useMemo(
+    () => assets.slice(index + 1, index + 1 + PREFETCH_AHEAD_COUNT),
+    [assets, index]
+  );
+  const preloadRenderAssets = useMemo(
+    () => preloadAssets.slice(0, PRELOAD_RENDER_COUNT),
+    [preloadAssets]
+  );
+  currentAssetRef.current = currentAsset;
+  previousAssetRef.current = previousAsset;
+  nextAssetRef.current = nextAsset;
+  indexRef.current = index;
+  const horizontalPreviewAsset =
+    horizontalPreviewDirection === "next"
+      ? nextAsset
+      : horizontalPreviewDirection === "previous"
+        ? previousAsset
+        : undefined;
   const pendingDeleteSet = useMemo(() => new Set(pendingDeleteIds), [pendingDeleteIds]);
   const favoriteSet = useMemo(() => new Set(favoriteIds), [favoriteIds]);
-  const assetLookup = useMemo(() => {
-    const map = new Map<string, PhotoAsset>();
-    assetPool.forEach((asset) => map.set(asset.id, asset));
-    assets.forEach((asset) => map.set(asset.id, asset));
-    return map;
-  }, [assetPool, assets]);
   const pendingDeleteAssets = useMemo(
     () =>
       pendingDeleteIds
@@ -238,6 +275,7 @@ export default function App() {
       }
 
       const shuffledPool = shuffleAssets(collected);
+      setAssetLookup(new Map(collected.map((asset) => [asset.id, asset])));
       setAssetPool(shuffledPool);
       fillNextBatch(shuffledPool, 0, true);
     } catch (error) {
@@ -255,28 +293,15 @@ export default function App() {
   }, [loadAssets, permission?.granted, refreshToken]);
 
   useEffect(() => {
-    if (!permission?.granted || loading || assets.length === 0) {
+    if (preloadAssets.length === 0) {
       return;
     }
 
-    if (index >= assets.length) {
-      if (poolCursor >= assetPool.length) {
-        const reshuffledPool = shuffleAssets(assetPool);
-        setAssetPool(reshuffledPool);
-        fillNextBatch(reshuffledPool, 0, true);
-        return;
-      }
-
-      fillNextBatch(assetPool, poolCursor);
-    }
-  }, [assetPool, assets.length, fillNextBatch, index, loading, permission?.granted, poolCursor]);
-
-  useEffect(() => {
-    const upcomingAssets = assets.slice(index + 1, Math.min(index + 5, assets.length));
-    upcomingAssets.forEach((asset) => {
-      void Image.prefetch(asset.uri);
-    });
-  }, [assets, index]);
+    void ExpoImage.prefetch(
+      preloadAssets.map((asset) => asset.uri),
+      { cachePolicy: "memory-disk" }
+    );
+  }, [preloadAssets]);
 
   const removeMarkedAssets = useCallback(async () => {
     if (pendingDeleteIds.length === 0) {
@@ -288,6 +313,7 @@ export default function App() {
     setDeletePreviewVisible(false);
     setAssets([]);
     setAssetPool([]);
+    setAssetLookup(new Map());
     setPoolCursor(0);
     setIndex(0);
     setHistory([]);
@@ -327,6 +353,25 @@ export default function App() {
     setPreviewingDeleteAssetId((current) => (current === assetId ? null : current));
   }, []);
 
+  const advanceBatchOrIndex = useCallback((nextIndex: number) => {
+    if (nextIndex < assets.length) {
+      setIndex(nextIndex);
+      return;
+    }
+
+    const nextPool = assetPoolRef.current;
+    const nextCursor = poolCursorRef.current;
+
+    if (nextCursor >= nextPool.length) {
+      const reshuffledPool = shuffleAssets(nextPool);
+      setAssetPool(reshuffledPool);
+      fillNextBatch(reshuffledPool, 0, true);
+      return;
+    }
+
+    fillNextBatch(nextPool, nextCursor);
+  }, [assets.length, fillNextBatch]);
+
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (nextState) => {
       const wasActive = appState.current === "active";
@@ -363,78 +408,143 @@ export default function App() {
     };
   }, [confirmPendingDeletion, pendingDeleteIds.length]);
 
-  const moveToNext = useCallback((decision: Decision) => {
-    if (!currentAsset) {
+  const moveToNext = useCallback((decision: Decision, actedAsset: PhotoAsset | undefined, actedIndex: number) => {
+    if (!actedAsset) {
       isTransitioningRef.current = false;
       return;
     }
 
     resetZoom();
 
-    const addedPendingDelete = decision === "delete" && !pendingDeleteSet.has(currentAsset.id);
+    const addedPendingDelete = decision === "delete" && !pendingDeleteSet.has(actedAsset.id);
 
-    if (decision === "delete" && !pendingDeleteSet.has(currentAsset.id)) {
-      setPendingDeleteIds((prev) => [...prev, currentAsset.id]);
+    if (decision === "delete" && !pendingDeleteSet.has(actedAsset.id)) {
+      setPendingDeleteIds((prev) => [...prev, actedAsset.id]);
     }
 
     setHistory((prev) => [
       ...prev,
       {
-        assetId: currentAsset.id,
-        asset: currentAsset,
+        assetId: actedAsset.id,
+        asset: actedAsset,
         action: decision,
-        previousIndex: index,
+        previousIndex: actedIndex,
         addedPendingDelete,
         addedFavorite: false
       }
     ]);
-    setIndex((prev) => prev + 1);
     translate.setValue({ x: 0, y: 0 });
+    advanceBatchOrIndex(actedIndex + 1);
     isTransitioningRef.current = false;
-  }, [currentAsset, index, pendingDeleteSet, resetZoom, translate]);
+  }, [advanceBatchOrIndex, pendingDeleteSet, resetZoom, translate]);
 
-  const favoriteAndNext = useCallback(() => {
-    if (!currentAsset) {
+  const favoriteAndNext = useCallback((actedAsset = currentAssetRef.current, actedIndex = indexRef.current) => {
+    if (!actedAsset) {
+      isTransitioningRef.current = false;
       return;
     }
 
     resetZoom();
 
-    const addedFavorite = !favoriteSet.has(currentAsset.id);
+    const addedFavorite = !favoriteSet.has(actedAsset.id);
     if (addedFavorite) {
-      setFavoriteIds((prev) => [...prev, currentAsset.id]);
+      setFavoriteIds((prev) => [...prev, actedAsset.id]);
     }
 
     setHistory((prev) => [
       ...prev,
       {
-        assetId: currentAsset.id,
-        asset: currentAsset,
+        assetId: actedAsset.id,
+        asset: actedAsset,
         action: "favorite",
-        previousIndex: index,
+        previousIndex: actedIndex,
         addedPendingDelete: false,
         addedFavorite
       }
     ]);
-    setIndex((prev) => prev + 1);
     translate.setValue({ x: 0, y: 0 });
-  }, [currentAsset, favoriteSet, index, resetZoom, translate]);
+    advanceBatchOrIndex(actedIndex + 1);
+    isTransitioningRef.current = false;
+  }, [advanceBatchOrIndex, favoriteSet, resetZoom, translate]);
 
-  const animateDecision = useCallback((decision: Decision) => {
+  const deleteAndNext = useCallback((actedAsset = currentAssetRef.current, actedIndex = indexRef.current) => {
     if (isTransitioningRef.current) {
       return;
     }
 
     isTransitioningRef.current = true;
     Animated.timing(translate, {
+      toValue: { x: 0, y: -SCREEN_HEIGHT - CARD_HEIGHT },
+      duration: 180,
+      useNativeDriver: true
+    }).start(({ finished }) => {
+      if (finished) {
+        moveToNext("delete", actedAsset, actedIndex);
+        return;
+      }
+
+      translate.setValue({ x: 0, y: 0 });
+      isTransitioningRef.current = false;
+    });
+  }, [moveToNext, translate]);
+
+  const setHorizontalPreview = useCallback((direction: HorizontalPreviewDirection | null) => {
+    if (horizontalPreviewDirectionRef.current === direction) {
+      return;
+    }
+
+    horizontalPreviewDirectionRef.current = direction;
+    setHorizontalPreviewDirection(direction);
+  }, []);
+
+  const settleHorizontalPreview = useCallback(() => {
+    setHorizontalPreview(null);
+    Animated.spring(translate, {
+      toValue: { x: 0, y: 0 },
+      tension: 70,
+      friction: 10,
+      useNativeDriver: true
+    }).start();
+  }, [setHorizontalPreview, translate]);
+
+  const browseHorizontally = useCallback((direction: "next" | "previous") => {
+    if (isTransitioningRef.current) {
+      return;
+    }
+
+    const targetIndex = indexRef.current + (direction === "next" ? 1 : -1);
+    if (
+      (direction === "previous" && targetIndex < 0) ||
+      (direction === "next" && !nextAssetRef.current)
+    ) {
+      settleHorizontalPreview();
+      return;
+    }
+
+    isTransitioningRef.current = true;
+    setHorizontalPreview(direction);
+    Animated.timing(translate, {
       toValue: {
-        x: decision === "delete" ? SCREEN_WIDTH : -SCREEN_WIDTH,
+        x: direction === "next" ? -DRAWER_PREVIEW_DISTANCE : DRAWER_PREVIEW_DISTANCE,
         y: 0
       },
-      duration: 140,
+      duration: 110,
       useNativeDriver: true
-    }).start(() => moveToNext(decision));
-  }, [moveToNext, translate]);
+    }).start(({ finished }) => {
+      if (finished) {
+        resetZoom();
+        if (direction === "next") {
+          advanceBatchOrIndex(targetIndex);
+        } else {
+          setIndex(targetIndex);
+        }
+      }
+
+      translate.setValue({ x: 0, y: 0 });
+      setHorizontalPreview(null);
+      isTransitioningRef.current = false;
+    });
+  }, [advanceBatchOrIndex, resetZoom, setHorizontalPreview, settleHorizontalPreview, translate]);
 
   const panResponder = useMemo(() => PanResponder.create({
     onMoveShouldSetPanResponder: (_, gesture) =>
@@ -442,48 +552,96 @@ export default function App() {
       !isPanningZoomRef.current &&
       !isTransitioningRef.current &&
       currentScaleRef.current <= 1.02 &&
-      (Math.abs(gesture.dx) > 8 || Math.abs(gesture.vx) > SWIPE_VELOCITY_THRESHOLD),
+      (
+        Math.abs(gesture.dx) > 8 ||
+        Math.abs(gesture.dy) > 8 ||
+        Math.abs(gesture.vx) > SWIPE_VELOCITY_THRESHOLD ||
+        Math.abs(gesture.vy) > SWIPE_VELOCITY_THRESHOLD
+      ),
     onPanResponderGrant: () => {
       translate.stopAnimation();
+      setHorizontalPreview(null);
     },
     onPanResponderTerminationRequest: () => false,
     onPanResponderMove: (_, gesture) => {
-      translate.setValue({
-        x: gesture.dx,
-        y: gesture.dy * 0.18
-      });
+      const isHorizontal = Math.abs(gesture.dx) > Math.abs(gesture.dy);
+      if (isHorizontal) {
+        const previewDirection =
+          gesture.dx < -8 ? "next" : gesture.dx > 8 ? "previous" : null;
+
+        if (
+          (previewDirection === "previous" && !previousAssetRef.current) ||
+          (previewDirection === "next" && !nextAssetRef.current)
+        ) {
+          setHorizontalPreview(null);
+          translate.setValue({ x: 0, y: 0 });
+          return;
+        }
+
+        setHorizontalPreview(previewDirection);
+        const clampedX = Math.max(-DRAWER_PREVIEW_DISTANCE, Math.min(DRAWER_PREVIEW_DISTANCE, gesture.dx * 0.55));
+        translate.setValue({ x: clampedX, y: 0 });
+        return;
+      }
+
+      setHorizontalPreview(null);
+      translate.setValue({ x: gesture.dx * 0.12, y: gesture.dy });
     },
     onPanResponderRelease: (_, gesture) => {
+      const isVerticalDelete =
+        gesture.dy < -VERTICAL_SWIPE_THRESHOLD &&
+        Math.abs(gesture.dy) > Math.abs(gesture.dx) * 1.15;
       const isVerticalFavorite =
         gesture.dy > VERTICAL_SWIPE_THRESHOLD &&
         Math.abs(gesture.dy) > Math.abs(gesture.dx) * 1.15;
-      const isHorizontalDelete =
-        gesture.dx > SWIPE_THRESHOLD ||
-        (gesture.vx > SWIPE_VELOCITY_THRESHOLD && gesture.dx > 30);
-      const isHorizontalKeep =
-        gesture.dx < -SWIPE_THRESHOLD ||
-        (gesture.vx < -SWIPE_VELOCITY_THRESHOLD && gesture.dx < -30);
+
+      if (isVerticalDelete) {
+        deleteAndNext(currentAssetRef.current, indexRef.current);
+        return;
+      }
 
       if (isVerticalFavorite) {
         if (isTransitioningRef.current) {
           return;
         }
         isTransitioningRef.current = true;
+        const actedAsset = currentAssetRef.current;
+        const actedIndex = indexRef.current;
         Animated.timing(translate, {
-          toValue: { x: 0, y: SCREEN_HEIGHT },
+          toValue: { x: 0, y: SCREEN_HEIGHT + CARD_HEIGHT },
           duration: 180,
           useNativeDriver: true
-        }).start(() => favoriteAndNext());
+        }).start(({ finished }) => {
+          if (finished) {
+            favoriteAndNext(actedAsset, actedIndex);
+            return;
+          }
+
+          translate.setValue({ x: 0, y: 0 });
+          isTransitioningRef.current = false;
+        });
         return;
       }
 
-      if (isHorizontalKeep) {
-        animateDecision("keep");
+      const isBrowseNext =
+        gesture.dx < -HORIZONTAL_BROWSE_THRESHOLD ||
+        (gesture.vx < -SWIPE_VELOCITY_THRESHOLD && gesture.dx < -30);
+      const isBrowsePrevious =
+        gesture.dx > HORIZONTAL_BROWSE_THRESHOLD ||
+        (gesture.vx > SWIPE_VELOCITY_THRESHOLD && gesture.dx > 30);
+
+      if (isBrowseNext) {
+        browseHorizontally("next");
         return;
       }
 
-      if (isHorizontalDelete) {
-        animateDecision("delete");
+      if (isBrowsePrevious) {
+        browseHorizontally("previous");
+        return;
+      }
+
+      if (Math.abs(gesture.dx) > 16) {
+        settleHorizontalPreview();
         return;
       }
 
@@ -493,19 +651,20 @@ export default function App() {
       }).start();
     },
     onPanResponderTerminate: () => {
+      setHorizontalPreview(null);
       Animated.spring(translate, {
         toValue: { x: 0, y: 0 },
         useNativeDriver: true
       }).start();
     }
-  }), [animateDecision, favoriteAndNext, translate]);
+  }), [browseHorizontally, deleteAndNext, favoriteAndNext, setHorizontalPreview, settleHorizontalPreview, translate]);
 
   if (!permission) {
     return (
       <SafeAreaView style={styles.permissionScreen}>
         <StatusBar style="dark" />
         <Text style={styles.title}>Photo Flow</Text>
-        <Text style={styles.subtitle}>Tap below to explicitly request Android photo permission.</Text>
+        <Text style={styles.subtitle}>Tap below to explicitly request photo library permission.</Text>
         <Pressable style={styles.primaryButton} onPress={() => void requestPermission()}>
           <Text style={styles.primaryButtonText}>Request photo access</Text>
         </Pressable>
@@ -585,7 +744,13 @@ export default function App() {
               renderItem={({ item }) => (
                 <View style={styles.previewCard}>
                   <Pressable onPress={() => setPreviewingDeleteAssetId(item.id)}>
-                    <Image source={{ uri: item.uri }} style={styles.previewImage} resizeMode="cover" />
+                    <ExpoImage
+                      source={{ uri: item.uri }}
+                      recyclingKey={item.id}
+                      style={styles.previewImage}
+                      contentFit="cover"
+                      transition={0}
+                    />
                   </Pressable>
                   <View style={styles.previewFooter}>
                     <Text style={styles.previewTime} numberOfLines={1}>
@@ -633,7 +798,13 @@ export default function App() {
             </Pressable>
           </View>
           {previewingDeleteAsset ? (
-            <Image source={{ uri: previewingDeleteAsset.uri }} style={styles.lightboxImage} resizeMode="contain" />
+            <ExpoImage
+              source={{ uri: previewingDeleteAsset.uri }}
+              recyclingKey={previewingDeleteAsset.id}
+              style={styles.lightboxImage}
+              contentFit="contain"
+              transition={0}
+            />
           ) : null}
           {previewingDeleteAsset ? (
             <View style={styles.lightboxActions}>
@@ -661,39 +832,65 @@ export default function App() {
       ) : null}
 
       <View style={styles.deck}>
-        {nextAsset ? (
-          <View style={[styles.card, styles.nextCard]}>
-            <Image source={{ uri: nextAsset.uri }} style={styles.photoBackground} resizeMode="cover" blurRadius={16} />
-            <Image source={{ uri: nextAsset.uri }} style={styles.photo} resizeMode="contain" />
+        <View style={[styles.card, styles.nextCard]} pointerEvents="none" />
+
+        {preloadRenderAssets.map((asset) => (
+          <ExpoImage
+            key={`preload-${asset.id}`}
+            source={{ uri: asset.uri }}
+            recyclingKey={`preload-${asset.id}`}
+            style={styles.hiddenPreloadImage}
+            contentFit="contain"
+            transition={0}
+            cachePolicy="memory-disk"
+          />
+        ))}
+
+        {horizontalPreviewAsset ? (
+          <View
+            style={[
+              styles.card,
+              styles.drawerCard,
+              horizontalPreviewDirection === "next" ? styles.drawerNextCard : styles.drawerPreviousCard
+            ]}
+            pointerEvents="none"
+          >
+            <ExpoImage
+              source={{ uri: horizontalPreviewAsset.uri }}
+              recyclingKey={`drawer-${horizontalPreviewDirection}-${horizontalPreviewAsset.id}`}
+              style={styles.drawerPhoto}
+              contentFit="contain"
+              transition={0}
+              cachePolicy="memory-disk"
+            />
+            <Text
+              style={[
+                styles.drawerLabel,
+                horizontalPreviewDirection === "next" ? styles.drawerLabelRight : styles.drawerLabelLeft
+              ]}
+            >
+              {horizontalPreviewDirection === "next" ? "NEXT" : "PREVIOUS"}
+            </Text>
           </View>
         ) : null}
 
         {currentAsset ? (
           <Animated.View
+            key={`current-${currentAsset.id}`}
+            renderToHardwareTextureAndroid
+            shouldRasterizeIOS
             style={[
               styles.card,
               styles.currentCard,
               {
                 transform: [
                   { translateX: translate.x },
-                  { translateY: translate.y },
-                  {
-                    rotate: translate.x.interpolate({
-                      inputRange: [-SCREEN_WIDTH, 0, SCREEN_WIDTH],
-                      outputRange: ["-10deg", "0deg", "10deg"]
-                    })
-                  }
+                  { translateY: translate.y }
                 ]
               }
             ]}
             {...panResponder.panHandlers}
           >
-            <Image
-              source={{ uri: currentAsset.uri }}
-              style={styles.photoBackground}
-              resizeMode="cover"
-              blurRadius={18}
-            />
             <View
               style={styles.zoomLayer}
               onStartShouldSetResponder={(event) => event.nativeEvent.touches.length >= 2}
@@ -768,8 +965,10 @@ export default function App() {
                 }
               }}
             >
-              <Animated.Image
+              <AnimatedExpoImage
+                key={currentAsset.id}
                 source={{ uri: currentAsset.uri }}
+                recyclingKey={currentAsset.id}
                 style={[
                   styles.photo,
                   {
@@ -780,28 +979,19 @@ export default function App() {
                     ]
                   }
                 ]}
-                resizeMode="contain"
+                contentFit="contain"
+                transition={0}
               />
             </View>
 
             <View style={styles.overlayTop}>
               <SwipeBadge
-                text="KEEP"
-                color="#8ad7a4"
-                align="left"
-                opacity={translate.x.interpolate({
-                  inputRange: [-180, -40, 0],
-                  outputRange: [1, 0.2, 0],
-                  extrapolate: "clamp"
-                })}
-              />
-              <SwipeBadge
                 text="DELETE"
                 color="#ff8c7a"
-                align="right"
-                opacity={translate.x.interpolate({
-                  inputRange: [0, 40, 180],
-                  outputRange: [0, 0.2, 1],
+                align="center"
+                opacity={translate.y.interpolate({
+                  inputRange: [-180, -40, 0],
+                  outputRange: [1, 0.2, 0],
                   extrapolate: "clamp"
                 })}
               />
@@ -828,7 +1018,6 @@ export default function App() {
                   {favoriteSet.has(currentAsset.id) ? (
                     <Text style={styles.favoriteBadge}>★</Text>
                   ) : null}
-                  <Text style={styles.counterText}>{index + 1}</Text>
                 </View>
               </View>
             </View>
@@ -848,18 +1037,6 @@ export default function App() {
         )}
       </View>
 
-      <View style={styles.footerActions}>
-        <ActionButton
-          label="Undo"
-          description="Back"
-          tone="neutral"
-          disabled={history.length === 0}
-          onPress={undoLastAction}
-        />
-        <ActionButton label="Keep" description="Left" tone="keep" onPress={() => animateDecision("keep")} />
-        <ActionButton label="Favorite" description="Star" tone="favorite" onPress={favoriteAndNext} />
-        <ActionButton label="Delete" description="Right" tone="delete" onPress={() => animateDecision("delete")} />
-      </View>
     </SafeAreaView>
   );
 }
@@ -983,38 +1160,74 @@ const styles = StyleSheet.create({
   currentCard: {
     position: "absolute",
     shadowColor: "#000",
-    shadowOffset: { width: 0, height: 18 },
-    shadowOpacity: 0.35,
-    shadowRadius: 22,
-    elevation: 12
+    shadowOffset: { width: 0, height: 8 },
+    shadowOpacity: 0.18,
+    shadowRadius: 12,
+    elevation: 3
   },
   nextCard: {
     transform: [{ scale: 0.97 }, { translateY: 10 }],
     opacity: 0.4
   },
-  photo: {
+  drawerCard: {
     position: "absolute",
-    inset: 0,
+    width: DRAWER_PANEL_WIDTH,
+    backgroundColor: "#111923",
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.08)"
+  },
+  drawerPreviousCard: {
+    left: 0,
+    transform: [{ scale: 0.96 }]
+  },
+  drawerNextCard: {
+    right: 0,
+    transform: [{ scale: 0.96 }]
+  },
+  drawerPhoto: {
+    width: "100%",
+    height: "100%",
+    opacity: 0.72
+  },
+  drawerLabel: {
+    position: "absolute",
+    top: 22,
+    color: "#dce8f3",
+    fontSize: 13,
+    fontWeight: "900",
+    letterSpacing: 1.2,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: "rgba(8,11,14,0.55)",
+    overflow: "hidden"
+  },
+  drawerLabelLeft: {
+    left: 18
+  },
+  drawerLabelRight: {
+    right: 18
+  },
+  photo: {
     width: "100%",
     height: "100%"
+  },
+  hiddenPreloadImage: {
+    position: "absolute",
+    width: CARD_WIDTH,
+    height: CARD_HEIGHT,
+    opacity: 0
   },
   zoomLayer: {
     position: "absolute",
     inset: 0
-  },
-  photoBackground: {
-    position: "absolute",
-    inset: 0,
-    width: "100%",
-    height: "100%"
   },
   overlayTop: {
     position: "absolute",
     top: 22,
     left: 20,
     right: 20,
-    flexDirection: "row",
-    justifyContent: "space-between"
+    alignItems: "center"
   },
   overlayBottom: {
     position: "absolute",
@@ -1070,11 +1283,6 @@ const styles = StyleSheet.create({
     fontSize: 19,
     fontWeight: "800",
     marginBottom: 0
-  },
-  counterText: {
-    color: "#dbe4ec",
-    fontSize: 18,
-    fontWeight: "700"
   },
   favoriteBadge: {
     color: "#ffd36d",
